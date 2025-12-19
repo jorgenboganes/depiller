@@ -444,7 +444,7 @@ export default function Home() {
 	const selectionMatches = useMemo(() => highlightSelectionMatches(), []);
 
 	const iconButtonClass =
-		"cursor-pointer rounded-lg bg-gray-100 p-2 ring-2 ring-gray-400 hover:bg-gray-200";
+		"cursor-pointer rounded-lg bg-gray-100 p-2 ring-2 ring-gray-400 hover:bg-gray-200 disabled:opacity-40";
 
 	return (
 		<div className="h-full min-h-0">
@@ -461,7 +461,7 @@ export default function Home() {
 							key={item.id}
 							className={[
 								"relative min-w-0 flex-1 min-h-0 h-full overflow-hidden rounded-xl ring-2 cursor-text",
-								ringClass(item.status),
+								isFocused ? "ring-blue-400" : ringClass(item.status),
 							].join(" ")}
 							onPointerDown={(event) => {
 								if (event.button !== 0) return;
@@ -514,14 +514,15 @@ export default function Home() {
 										<MinusIcon className="h-4 w-4" />
 									</button>
 								)}
-
 								<button
 									type="button"
 									onPointerDown={stopPointerDown}
 									onClick={() => {
+										if (editors.length > 4) return;
 										insertEditorAfter(item.id);
 										flashFeedback(item.id, "add");
 									}}
+									disabled={editors.length >= 5}
 									className={iconButtonClass}
 									aria-label="Add pane to the right"
 									title="Add pane to the right"
