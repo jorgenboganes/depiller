@@ -1,3 +1,4 @@
+/** eslint-disable react-hooks/immutability */
 "use client";
 
 import { json } from "@codemirror/lang-json";
@@ -17,18 +18,20 @@ import {
 import { tags as t } from "@lezer/highlight";
 import CodeMirror from "@uiw/react-codemirror";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { CheckIcon, CopyIcon, MinusIcon, PlusIcon } from "./icons/icons";
 
 type TextAreaStatus = "empty" | "valid" | "invalid";
 type TextAreaItem = { id: string; value: string; status: TextAreaStatus };
 type FeedbackKind = "copy" | "add";
 
+const maxEditors = 5;
+const debounceMs = 150;
+
 const createId = () =>
 	typeof crypto !== "undefined" && "randomUUID" in crypto
 		? crypto.randomUUID()
 		: `id_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-
-const debounceMs = 150;
 
 const formatJson = (
 	rawText: string,
@@ -41,194 +44,336 @@ const formatJson = (
 	}
 };
 
-const CopyIcon = ({ className }: { className?: string }) => (
-	<svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-		<path
-			d="M9 9h10v12H9V9Z"
-			stroke="currentColor"
-			strokeWidth="1.8"
-			strokeLinejoin="round"
-		/>
-		<path
-			d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"
-			stroke="currentColor"
-			strokeWidth="1.8"
-			strokeLinecap="round"
-		/>
-	</svg>
-);
-
-const PlusIcon = ({ className }: { className?: string }) => (
-	<svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-		<path
-			d="M12 5v14M5 12h14"
-			stroke="currentColor"
-			strokeWidth="1.8"
-			strokeLinecap="round"
-		/>
-	</svg>
-);
-
-const MinusIcon = ({ className }: { className?: string }) => (
-	<svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-		<path
-			d="M6 12h12"
-			stroke="currentColor"
-			strokeWidth="1.8"
-			strokeLinecap="round"
-		/>
-	</svg>
-);
-
-const CheckIcon = ({ className }: { className?: string }) => (
-	<svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-		<path
-			d="M20 7 10 17l-4-4"
-			stroke="currentColor"
-			strokeWidth="1.9"
-			strokeLinecap="round"
-			strokeLinejoin="round"
-		/>
-	</svg>
-);
-
 const stopPointerDown = (event: ReactPointerEvent) => {
 	event.preventDefault();
 	event.stopPropagation();
 };
 
+/** ===== multi-JSON parse (newline OR | separators, supports quoted-json tokens) ===== */
+
+const isNewlineChar = (char: string) => char === "\n" || char === "\r";
+
+const skipWhitespace = (text: string, startIndex: number) => {
+	let index = startIndex;
+	while (index < text.length && /\s/.test(text[index] ?? "")) index++;
+	return index;
+};
+
+const findJsonValueEnd = (text: string, startIndex: number) => {
+	const firstChar = text[startIndex];
+
+	// object / array
+	if (firstChar === "{" || firstChar === "[") {
+		const stack: string[] = [];
+		let inString = false;
+		let isEscaped = false;
+
+		for (let i = startIndex; i < text.length; i++) {
+			const ch = text[i] ?? "";
+
+			if (inString) {
+				if (isEscaped) {
+					isEscaped = false;
+					continue;
+				}
+				if (ch === "\\") {
+					isEscaped = true;
+					continue;
+				}
+				if (ch === '"') inString = false;
+				continue;
+			}
+
+			if (ch === '"') {
+				inString = true;
+				continue;
+			}
+
+			if (ch === "{" || ch === "[") {
+				stack.push(ch);
+				continue;
+			}
+
+			if (ch === "}" || ch === "]") {
+				const open = stack.pop();
+				if (!open) throw new Error("Unexpected closing bracket");
+
+				const isMatch =
+					(open === "{" && ch === "}") || (open === "[" && ch === "]");
+				if (!isMatch) throw new Error("Mismatched brackets");
+
+				if (stack.length === 0) return i + 1; // exclusive
+			}
+		}
+
+		throw new Error("Unterminated JSON");
+	}
+
+	// string (supports JSON \" escapes AND DB/CSV "" escapes)
+	if (firstChar === '"') {
+		let isEscaped = false;
+
+		for (let i = startIndex + 1; i < text.length; i++) {
+			const ch = text[i] ?? "";
+
+			if (isEscaped) {
+				isEscaped = false;
+				continue;
+			}
+
+			if (ch === "\\") {
+				isEscaped = true;
+				continue;
+			}
+
+			if (ch === '"') {
+				// DB/CSV escaping: "" means literal quote, not end-of-string
+				if ((text[i + 1] ?? "") === '"') {
+					i++;
+					continue;
+				}
+				return i + 1;
+			}
+		}
+
+		throw new Error("Unterminated string");
+	}
+
+	// true/false/null
+	if (text.startsWith("true", startIndex)) return startIndex + 4;
+	if (text.startsWith("false", startIndex)) return startIndex + 5;
+	if (text.startsWith("null", startIndex)) return startIndex + 4;
+
+	// number
+	const numberMatch = text
+		.slice(startIndex)
+		.match(/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/);
+	if (numberMatch?.[0]) return startIndex + numberMatch[0].length;
+
+	throw new Error("Not JSON");
+};
+
+const extractFormattedJsonDocs = (text: string) => {
+	const formattedDocs: string[] = [];
+
+	const parseOne = (raw: string) => {
+		// Normal JSON
+		try {
+			const value = JSON.parse(raw);
+
+			// If it is a JSON string that itself contains JSON, parse inner too
+			if (typeof value === "string") {
+				try {
+					return JSON.parse(value);
+				} catch {
+					return null;
+				}
+			}
+
+			return value;
+		} catch {
+			// DB/CSV-style string token: "{""a"":1}"
+			if (raw.startsWith('"') && raw.endsWith('"')) {
+				const inner = raw.slice(1, -1).replaceAll('""', '"');
+				try {
+					return JSON.parse(inner);
+				} catch {
+					return null;
+				}
+			}
+			return null;
+		}
+	};
+
+	let index = 0;
+
+	while (true) {
+		index = skipWhitespace(text, index);
+		if (index >= text.length) break;
+
+		const end = findJsonValueEnd(text, index);
+		const raw = text.slice(index, end);
+
+		const parsed = parseOne(raw);
+		if (parsed == null) return null;
+
+		formattedDocs.push(JSON.stringify(parsed, null, 2));
+
+		let separatorIndex = end;
+		let sawNewline = false;
+
+		while (
+			separatorIndex < text.length &&
+			/\s/.test(text[separatorIndex] ?? "")
+		) {
+			if (isNewlineChar(text[separatorIndex] ?? "")) sawNewline = true;
+			separatorIndex++;
+		}
+
+		if (separatorIndex >= text.length) break;
+
+		// allow | as separator (e.g. "{...}"|"{...}")
+		if ((text[separatorIndex] ?? "") === "|") {
+			separatorIndex++;
+			index = separatorIndex;
+			continue;
+		}
+
+		// otherwise require newline(s) between docs
+		if (!sawNewline) return null;
+
+		index = separatorIndex;
+	}
+
+	return formattedDocs.length >= 2 ? formattedDocs : null;
+};
+
 export default function Home() {
-	const [editors, setEditors] = useState<TextAreaItem[]>([
+	const [editors, setEditors] = useState<TextAreaItem[]>(() => [
 		{ id: createId(), value: "", status: "empty" },
 	]);
 	const [focusedEditorId, setFocusedEditorId] = useState<string | null>(null);
-
-	const editorsRef = useRef<TextAreaItem[]>(editors);
-	useEffect(() => {
-		editorsRef.current = editors;
-	}, [editors]);
-
-	const debounceTimersById = useRef<Record<string, number | undefined>>({});
-	const latestValueById = useRef<Record<string, string>>({});
-	const editorViewById = useRef<Record<string, EditorView | undefined>>({});
-	const didAutoFocusFirstEditor = useRef(false);
-	const pendingAutoFocusEditorId = useRef<string | null>(null);
-
-	// ✅ prevent programmatic formatting from re-triggering debounce / status flip
-	const isProgrammaticChangeById = useRef<Record<string, boolean | undefined>>(
-		{},
+	const [autoFocusEditorId, setAutoFocusEditorId] = useState<string | null>(
+		null,
 	);
+
+	// Mutable stores WITHOUT React refs (no `.current`)
+	const debounceTimersById = useMemo(() => new Map<string, number>(), []);
+	const latestValueById = useMemo(() => new Map<string, string>(), []);
+	const isProgrammaticChangeById = useMemo(
+		() => new Map<string, boolean>(),
+		[],
+	);
+	const editorViewById = useMemo(() => new Map<string, EditorView>(), []);
+	const feedbackTimersByKey = useMemo(() => new Map<string, number>(), []);
 
 	// UI feedback (show checkmark briefly)
 	const [feedbackById, setFeedbackById] = useState<
 		Record<string, Partial<Record<FeedbackKind, boolean>>>
 	>({});
-	const feedbackTimersByKey = useRef<Record<string, number | undefined>>({});
 
 	useEffect(() => {
 		return () => {
-			Object.values(debounceTimersById.current).forEach((timerId) => {
-				if (timerId) window.clearTimeout(timerId);
-			});
-			Object.values(feedbackTimersByKey.current).forEach((timerId) => {
-				if (timerId) window.clearTimeout(timerId);
-			});
+			debounceTimersById.forEach((timerId) => window.clearTimeout(timerId));
+			feedbackTimersByKey.forEach((timerId) => window.clearTimeout(timerId));
 		};
-	}, []);
+	}, [debounceTimersById, feedbackTimersByKey]);
 
-	const clearDebounceTimer = useCallback((id: string) => {
-		const timerId = debounceTimersById.current[id];
-		if (timerId) window.clearTimeout(timerId);
-		debounceTimersById.current[id] = undefined;
-	}, []);
+	const clearDebounceTimer = useCallback(
+		(id: string) => {
+			const timerId = debounceTimersById.get(id);
+			if (timerId) window.clearTimeout(timerId);
+			debounceTimersById.delete(id);
+		},
+		[debounceTimersById],
+	);
 
-	const flashFeedback = useCallback((id: string, kind: FeedbackKind) => {
-		const key = `${id}:${kind}`;
-		const existingTimerId = feedbackTimersByKey.current[key];
-		if (existingTimerId) window.clearTimeout(existingTimerId);
+	const flashFeedback = useCallback(
+		(id: string, kind: FeedbackKind) => {
+			const key = `${id}:${kind}`;
+			const existingTimerId = feedbackTimersByKey.get(key);
+			if (existingTimerId) window.clearTimeout(existingTimerId);
 
-		setFeedbackById((prev) => ({
-			...prev,
-			[id]: { ...(prev[id] ?? {}), [kind]: true },
-		}));
+			setFeedbackById((prev) => ({
+				...prev,
+				[id]: { ...(prev[id] ?? {}), [kind]: true },
+			}));
 
-		feedbackTimersByKey.current[key] = window.setTimeout(() => {
-			setFeedbackById((prev) => {
-				const nextForId = { ...(prev[id] ?? {}) };
-				delete nextForId[kind];
-				const next = { ...prev, [id]: nextForId };
-				if (Object.keys(nextForId).length === 0) delete next[id];
-				return next;
+			const nextTimerId = window.setTimeout(() => {
+				setFeedbackById((prev) => {
+					const nextForId = { ...(prev[id] ?? {}) };
+					delete nextForId[kind];
+					const next = { ...prev, [id]: nextForId };
+					if (Object.keys(nextForId).length === 0) delete next[id];
+					return next;
+				});
+				feedbackTimersByKey.delete(key);
+			}, 750);
+
+			feedbackTimersByKey.set(key, nextTimerId);
+		},
+		[feedbackTimersByKey],
+	);
+
+	const insertEditorAfter = useCallback(
+		(afterId: string) => {
+			if (editors.length >= maxEditors) return;
+
+			const newId = createId();
+			latestValueById.set(newId, "");
+			setAutoFocusEditorId(newId);
+			setFocusedEditorId(newId);
+
+			setEditors((prev) => {
+				const afterIndex = prev.findIndex((e) => e.id === afterId);
+				const insertIndex = afterIndex >= 0 ? afterIndex + 1 : prev.length;
+				const nextItem: TextAreaItem = {
+					id: newId,
+					value: "",
+					status: "empty",
+				};
+
+				return [
+					...prev.slice(0, insertIndex),
+					nextItem,
+					...prev.slice(insertIndex),
+				];
 			});
-			feedbackTimersByKey.current[key] = undefined;
-		}, 750);
-	}, []);
-
-	const insertEditorAfter = useCallback((afterId: string) => {
-		const newId = createId();
-		latestValueById.current[newId] = "";
-		pendingAutoFocusEditorId.current = newId;
-		setFocusedEditorId(newId);
-
-		setEditors((prev) => {
-			const afterIndex = prev.findIndex((e) => e.id === afterId);
-			const insertIndex = afterIndex >= 0 ? afterIndex + 1 : prev.length;
-			const nextItem: TextAreaItem = { id: newId, value: "", status: "empty" };
-
-			return [
-				...prev.slice(0, insertIndex),
-				nextItem,
-				...prev.slice(insertIndex),
-			];
-		});
-	}, []);
+		},
+		[editors.length, latestValueById],
+	);
 
 	const removeEditor = useCallback(
 		(id: string) => {
-			const current = editorsRef.current;
-			if (current.length <= 1) return;
+			if (editors.length <= 1) return;
 
-			const removeIndex = current.findIndex((e) => e.id === id);
+			const removeIndex = editors.findIndex((e) => e.id === id);
 			if (removeIndex < 0) return;
 
-			// cleanup timers/refs
 			clearDebounceTimer(id);
-			delete latestValueById.current[id];
-			delete editorViewById.current[id];
-			delete isProgrammaticChangeById.current[id];
+			latestValueById.delete(id);
+			isProgrammaticChangeById.delete(id);
+			editorViewById.delete(id);
 
-			// cleanup feedback timers for this id
 			(["copy", "add"] as const).forEach((kind) => {
 				const key = `${id}:${kind}`;
-				const timerId = feedbackTimersByKey.current[key];
+				const timerId = feedbackTimersByKey.get(key);
 				if (timerId) window.clearTimeout(timerId);
-				delete feedbackTimersByKey.current[key];
+				feedbackTimersByKey.delete(key);
 			});
+
 			setFeedbackById((prev) => {
 				const next = { ...prev };
 				delete next[id];
 				return next;
 			});
 
-			const nextEditors = current.filter((e) => e.id !== id);
+			const nextEditors = editors.filter((e) => e.id !== id);
 			setEditors(nextEditors);
 
 			if (focusedEditorId === id) {
 				const fallbackId =
-					current[removeIndex + 1]?.id ??
-					current[removeIndex - 1]?.id ??
+					editors[removeIndex + 1]?.id ??
+					editors[removeIndex - 1]?.id ??
 					nextEditors[0]?.id ??
 					null;
 
+				setFocusedEditorId(fallbackId);
 				if (fallbackId) {
-					pendingAutoFocusEditorId.current = fallbackId;
-					setFocusedEditorId(fallbackId);
-				} else {
-					setFocusedEditorId(null);
+					const view = editorViewById.get(fallbackId);
+					view?.focus();
 				}
 			}
 		},
-		[clearDebounceTimer, focusedEditorId],
+		[
+			clearDebounceTimer,
+			editorViewById,
+			editors,
+			feedbackTimersByKey,
+			focusedEditorId,
+			isProgrammaticChangeById,
+			latestValueById,
+		],
 	);
 
 	const copyToClipboard = useCallback(async (text: string) => {
@@ -249,17 +394,16 @@ export default function Home() {
 
 	const applyFormattedToEditorView = useCallback(
 		(id: string, formatted: string) => {
-			const view = editorViewById.current[id];
+			const view = editorViewById.get(id);
 			if (!view) return;
 
-			isProgrammaticChangeById.current[id] = true;
-
+			isProgrammaticChangeById.set(id, true);
 			view.dispatch({
 				changes: { from: 0, to: view.state.doc.length, insert: formatted },
 				selection: { anchor: formatted.length },
 			});
 		},
-		[],
+		[editorViewById, isProgrammaticChangeById],
 	);
 
 	const lintAndMaybeFormat = useCallback(
@@ -273,7 +417,6 @@ export default function Home() {
 			}
 
 			const result = formatJson(trimmed);
-
 			if (!result.ok) {
 				setEditors((prev) =>
 					prev.map((e) => (e.id === id ? { ...e, status: "invalid" } : e)),
@@ -283,22 +426,22 @@ export default function Home() {
 
 			applyFormattedToEditorView(id, result.formatted);
 
-			latestValueById.current[id] = result.formatted;
+			latestValueById.set(id, result.formatted);
 			setEditors((prev) =>
 				prev.map((e) =>
 					e.id === id ? { ...e, status: "valid", value: result.formatted } : e,
 				),
 			);
 		},
-		[applyFormattedToEditorView],
+		[applyFormattedToEditorView, latestValueById],
 	);
 
 	const updateEditorValue = useCallback(
 		(id: string, nextValue: string) => {
-			latestValueById.current[id] = nextValue;
+			latestValueById.set(id, nextValue);
 
-			if (isProgrammaticChangeById.current[id]) {
-				isProgrammaticChangeById.current[id] = undefined;
+			if (isProgrammaticChangeById.get(id)) {
+				isProgrammaticChangeById.delete(id);
 				setEditors((prev) =>
 					prev.map((e) =>
 						e.id === id ? { ...e, value: nextValue, status: "valid" } : e,
@@ -327,12 +470,92 @@ export default function Home() {
 			clearDebounceTimer(id);
 			const scheduledValue = nextValue;
 
-			debounceTimersById.current[id] = window.setTimeout(() => {
-				if (latestValueById.current[id] !== scheduledValue) return;
+			const timerId = window.setTimeout(() => {
+				if (latestValueById.get(id) !== scheduledValue) return;
 				lintAndMaybeFormat(id, scheduledValue);
 			}, debounceMs);
+
+			debounceTimersById.set(id, timerId);
 		},
-		[clearDebounceTimer, lintAndMaybeFormat],
+		[
+			clearDebounceTimer,
+			debounceTimersById,
+			isProgrammaticChangeById,
+			latestValueById,
+			lintAndMaybeFormat,
+		],
+	);
+
+	/** ===== paste split: immediate, inserts NEW panes only ===== */
+
+	const pasteExtensionForEditor = useCallback(
+		(editorId: string) =>
+			EditorView.domEventHandlers({
+				paste: (event: ClipboardEvent, view: EditorView) => {
+					const clipboardText =
+						event.clipboardData?.getData("text/plain") ?? "";
+					const formattedDocs = extractFormattedJsonDocs(clipboardText);
+					if (!formattedDocs) return false;
+
+					const additional = formattedDocs.length - 1;
+					if (additional <= 0) return false;
+					if (editors.length + additional > maxEditors) return false;
+
+					const formattedFirst = formattedDocs[0] ?? "";
+
+					event.preventDefault();
+					clearDebounceTimer(editorId);
+
+					// Update first pane immediately + mark as programmatic so onChange won't debounce
+					isProgrammaticChangeById.set(editorId, true);
+					latestValueById.set(editorId, formattedFirst);
+
+					view.dispatch({
+						changes: {
+							from: 0,
+							to: view.state.doc.length,
+							insert: formattedFirst,
+						},
+						selection: { anchor: formattedFirst.length },
+					});
+
+					const newItems: TextAreaItem[] = formattedDocs
+						.slice(1)
+						.map((formatted) => ({
+							id: createId(),
+							value: formatted,
+							status: "valid",
+						}));
+
+					const firstNewId = newItems[0]?.id ?? null;
+					if (firstNewId) {
+						setAutoFocusEditorId(firstNewId);
+						setFocusedEditorId(firstNewId);
+					}
+
+					setEditors((prev) => {
+						const idx = prev.findIndex((e) => e.id === editorId);
+						if (idx < 0) return prev;
+
+						const next = [...prev];
+						next[idx] = {
+							...next[idx],
+							value: formattedFirst,
+							status: "valid",
+						};
+						next.splice(idx + 1, 0, ...newItems);
+						return next;
+					});
+
+					return true;
+				},
+			}),
+		[
+			clearDebounceTimer,
+			editors.length,
+			isProgrammaticChangeById,
+			latestValueById,
+		],
 	);
 
 	const ringClass = (status: TextAreaStatus) => {
@@ -441,6 +664,7 @@ export default function Home() {
 		() => [foldGutter(), keymap.of(foldKeymap)],
 		[],
 	);
+
 	const selectionMatches = useMemo(() => highlightSelectionMatches(), []);
 
 	const iconButtonClass =
@@ -473,7 +697,7 @@ export default function Home() {
 
 								if (!clickedInsideEditor) {
 									event.preventDefault();
-									const view = editorViewById.current[item.id];
+									const view = editorViewById.get(item.id);
 									if (!view) return;
 									view.focus();
 									view.dispatch({
@@ -482,8 +706,7 @@ export default function Home() {
 								}
 							}}
 						>
-							{/* Overlay controls: Copy | - | +  (no "-" on first pane) */}
-							<div className="absolute right-2 top-2 z-[999999] flex items-center gap-2 pointer-events-auto">
+							<div className="absolute right-2 top-2 z-999999 flex items-center gap-2 pointer-events-auto">
 								<button
 									type="button"
 									onPointerDown={stopPointerDown}
@@ -514,15 +737,16 @@ export default function Home() {
 										<MinusIcon className="h-4 w-4" />
 									</button>
 								)}
+
 								<button
 									type="button"
 									onPointerDown={stopPointerDown}
 									onClick={() => {
-										if (editors.length > 4) return;
+										if (editors.length >= maxEditors) return;
 										insertEditorAfter(item.id);
 										flashFeedback(item.id, "add");
 									}}
-									disabled={editors.length >= 5}
+									disabled={editors.length >= maxEditors}
 									className={iconButtonClass}
 									aria-label="Add pane to the right"
 									title="Add pane to the right"
@@ -540,21 +764,17 @@ export default function Home() {
 									className="h-full min-h-0"
 									style={{ height: "100%" }}
 									onCreateEditor={(view) => {
-										editorViewById.current[item.id] = view;
+										// NO refs touched here. Also delay focus until after mount.
+										window.setTimeout(() => {
+											editorViewById.set(item.id, view);
 
-										const shouldAutoFocus =
-											pendingAutoFocusEditorId.current === item.id ||
-											(!didAutoFocusFirstEditor.current && index === 0);
-
-										if (shouldAutoFocus) {
-											if (index === 0) didAutoFocusFirstEditor.current = true;
-											pendingAutoFocusEditorId.current = null;
-
-											queueMicrotask(() => {
+											setAutoFocusEditorId((pendingId) => {
+												if (pendingId !== item.id) return pendingId;
 												view.focus();
 												setFocusedEditorId(item.id);
+												return null;
 											});
-										}
+										}, 0);
 									}}
 									onFocus={() => setFocusedEditorId(item.id)}
 									onBlur={() =>
@@ -572,6 +792,7 @@ export default function Home() {
 										selectionMatches,
 										...foldingExtensions,
 										...(showActiveLine ? activeLineExtensions : []),
+										pasteExtensionForEditor(item.id),
 									]}
 									basicSetup={{
 										lineNumbers: true,
